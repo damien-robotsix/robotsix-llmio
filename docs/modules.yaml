@@ -24,6 +24,7 @@ modules:
       - tests/.env.example
       - tests/__init__.py
       - tests/conftest.py
+      - tests/test_lazy_exports.py
       - tests/FIXTURES.md
       - tests/fixtures/**
       - tests/core/**
