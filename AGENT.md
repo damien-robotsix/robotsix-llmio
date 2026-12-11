@@ -14,6 +14,10 @@ robotsix-llmio is a **library** ([repo-baseline tier](https://damien-robotsix.gi
 
 **Rationale:** Three test-split tickets (20260731T011721Z retry split, 20260730T123815Z tracing-live split, 20260729T144040Z tier split) referenced by ticket 20260802T142620Z-update-architecture-md-stale-test-file-r-1483 were merged without updating ARCHITECTURE.md, leaving stale file references that required a dedicated doc-only follow-up to correct — the same documentation-drift class already called out for the README configuration table.
 
+**Rule:** When adding a new file directly under `tests/` that is not covered by an existing module's `paths` glob in `docs/modules.yaml`, claim it under the owning module's `paths` in the same change (e.g. `tests/test_lazy_exports.py` → the `core` module). Otherwise the `baseline / Modules drift` check (`robotsix-modules validate`) fails because no module claims the file.
+
+**Rationale:** PR #782 (ticket 20261211T174101Z) added tests/test_lazy_exports.py without a modules.yaml claim; the modules drift CI check failed and a fixing_ci cycle added the claim to the core module in a follow-up commit.
+
 See [python.md — Tests](https://github.com/damien-robotsix/robotsix-standards/blob/main/python.md) for the shared-fixture-in-conftest rule.
 
 ## Configuration conventions
