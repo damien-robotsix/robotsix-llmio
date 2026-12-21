@@ -118,6 +118,8 @@ DEFAULT_IGNORE_CAPABLE: tuple[str, ...] = (
     "Sail Research",
     # 2026-10-13 drift-fix: cache-read $0.099/M vs StreamLake $0.022/M
     "Phala",
+    # 2026-12-21 drift-fix: cache-read $0.300/M vs StreamLake $0.026/M
+    "Relace",
 )
 
 
