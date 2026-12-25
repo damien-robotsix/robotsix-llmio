@@ -245,6 +245,58 @@ async def _messages_aiter(
         yield message
 
 
+def _classify_streamed_error(
+    text: str,
+    label: str,
+    *,
+    cause: BaseException | None = None,
+) -> None:
+    """Raise the Claude-SDK error matching *text*, if any classifier matches.
+
+    Shared by both failure paths in :func:`_stream_query` — the
+    raised-exception branch (which checks the partial text that had already
+    streamed into ``chunks`` before the exception fired) and the clean-return
+    branch (the SDK reporting ``is_error=True`` as a normal completion).
+    Classifiers are consulted in a fixed priority order — usage-exhausted,
+    then permanent-API, then auth — so the most specific permanent cause wins.
+
+    Returns normally (no-op) when *text* is empty or no classifier matches.
+    When *cause* is given (the except-path case), it is chained via ``from``
+    so the underlying SDK failure stays inspectable; the clean-return path
+    passes no cause and raises a plain error.
+    """
+    from ._errors import (
+        ClaudeSDKAuthError,
+        ClaudeSDKPermanentAPIError,
+        ClaudeSDKUsageExhaustedError,
+    )
+    from .transient import (
+        is_auth_error_text,
+        is_permanent_api_error_text,
+        is_usage_exhausted_text,
+    )
+
+    if not text:
+        return
+    if is_usage_exhausted_text(text):
+        error: BaseException = ClaudeSDKUsageExhaustedError(text)
+    elif is_permanent_api_error_text(text):
+        error = ClaudeSDKPermanentAPIError(
+            f"Anthropic API rejected the request ({label}): {text}"
+        )
+    elif is_auth_error_text(text):
+        error = ClaudeSDKAuthError(
+            f"Claude CLI authentication failed ({label}) — the stored "
+            f"credential is expired or rejected and must be renewed "
+            f"before this tier can serve again: {text}"
+        )
+    else:
+        return
+    if cause is not None:
+        raise error from cause
+    raise error
+
+
 async def _stream_query(
     prompt: str | list[dict[str, Any]],
     options: Any,  # ClaudeAgentOptions (lazy import to avoid cycle with model)
@@ -302,16 +354,8 @@ async def _stream_query(
     from ..exceptions import RobotsixLLMIOError
     from ._errors import (
         ClaudeSDKAPIError,
-        ClaudeSDKAuthError,
-        ClaudeSDKPermanentAPIError,
         ClaudeSDKQueryTimeout,
         ClaudeSDKTurnLimitError,
-        ClaudeSDKUsageExhaustedError,
-    )
-    from .transient import (
-        is_auth_error_text,
-        is_permanent_api_error_text,
-        is_usage_exhausted_text,
     )
 
     chunks: list[str] = []
@@ -373,28 +417,7 @@ async def _stream_query(
         # misclassified as an ordinary transient error, retried 3x at the
         # same exhausted tier, and finally leaked to the user verbatim.
         partial_text = "".join(chunks).strip()
-        if partial_text and is_usage_exhausted_text(partial_text):
-            raise ClaudeSDKUsageExhaustedError(partial_text) from exc
-        # Same shape, same reasoning: an API 400 streams in as assistant text
-        # and is then collapsed into the degenerate-success frame, which the
-        # classifier would otherwise call transient — burning all retries on a
-        # request that can never succeed. Checked before that branch so the
-        # permanent cause wins.
-        if partial_text and is_permanent_api_error_text(partial_text):
-            raise ClaudeSDKPermanentAPIError(
-                f"Anthropic API rejected the request ({label}): {partial_text}"
-            ) from exc
-        # Same shape again: an expired/rejected OAuth credential streams in as
-        # assistant text and is then collapsed into the degenerate-success
-        # frame. Without this branch the classifier calls it transient and the
-        # retry re-sends against the same dead credential, ending in an opaque
-        # transport failure that hides a plain "re-authenticate" instruction.
-        if partial_text and is_auth_error_text(partial_text):
-            raise ClaudeSDKAuthError(
-                f"Claude CLI authentication failed ({label}) — the stored "
-                f"credential is expired or rejected and must be renewed "
-                f"before this tier can serve again: {partial_text}"
-            ) from exc
+        _classify_streamed_error(partial_text, label, cause=exc)
         if extra_transient is not None and extra_transient(exc):
             raise ClaudeSDKTurnLimitError(
                 f"Claude Agent SDK hit the turn cap without "
@@ -417,44 +440,16 @@ async def _stream_query(
         text = (getattr(result, "result", None) or "").strip()
     reasoning = "\n\n".join(thoughts).strip()
 
-    # The SDK sometimes reports usage-exhaustion as a normal-looking
-    # completion (ResultMessage.is_error=True, no exception raised) rather
-    # than surfacing it as an error — left unhandled, the assistant-visible
-    # "You're out of usage credits" text would be returned as a genuine
-    # reply. Scoped narrowly to this one signature: any other is_error=True
-    # shape is left exactly as-is (out of scope for this fix).
-    if (
-        result is not None
-        and getattr(result, "is_error", False)
-        and is_usage_exhausted_text(text)
-    ):
-        raise ClaudeSDKUsageExhaustedError(text)
-
-    # Likewise for a request-validation rejection reported as a normal-looking
-    # completion — without this the "API Error: 400 ..." text is returned as if
-    # it were the model's genuine reply.
-    if (
-        result is not None
-        and getattr(result, "is_error", False)
-        and is_permanent_api_error_text(text)
-    ):
-        raise ClaudeSDKPermanentAPIError(
-            f"Anthropic API rejected the request ({label}): {text}"
-        )
-
-    # Likewise for an authentication failure reported as a normal-looking
-    # completion — without this the "Failed to authenticate. API Error: 401 ..."
-    # text is returned as if it were the model's genuine reply.
-    if (
-        result is not None
-        and getattr(result, "is_error", False)
-        and is_auth_error_text(text)
-    ):
-        raise ClaudeSDKAuthError(
-            f"Claude CLI authentication failed ({label}) — the stored "
-            f"credential is expired or rejected and must be renewed before "
-            f"this tier can serve again: {text}"
-        )
+    # The SDK sometimes reports usage-exhaustion, request-validation
+    # rejections, or authentication failures as a normal-looking completion
+    # (ResultMessage.is_error=True, no exception raised) rather than surfacing
+    # them as errors — left unhandled, the assistant-visible "You're out of
+    # usage credits" / "API Error: 400 ..." / "Failed to authenticate. API
+    # Error: 401 ..." text would be returned as if it were the model's genuine
+    # reply. The shared classifier helper checks all three in the same fixed
+    # priority order as the raised-exception path above.
+    if result is not None and getattr(result, "is_error", False):
+        _classify_streamed_error(text, label)
 
     span = get_recording_span()
     if span is not None:
